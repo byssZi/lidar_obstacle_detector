@@ -1,0 +1,73 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+  - Class: rviz/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz/Grid
+      Name: Grid
+      Enabled: true
+      Value: true
+      Color: 160; 160; 164
+      Cell Size: 5
+      Plane Cell Count: 20
+      Reference Frame: <Fixed Frame>
+    - Alpha: 0.8
+      Class: rviz/PointCloud2
+      Color Transformer: FlatColor
+      Color: 85; 170; 255
+      Enabled: true
+      Name: Ground
+      Size (m): 0.05
+      Style: Points
+      Topic: /obstacle_detector/cloud_ground
+      Value: true
+    - Alpha: 1
+      Class: rviz/PointCloud2
+      Color Transformer: FlatColor
+      Color: 255; 85; 85
+      Enabled: true
+      Name: Nonground
+      Size (m): 0.15
+      Style: Points
+      Topic: /obstacle_detector/cloud_clusters
+      Value: true
+    - Alpha: 1
+      Class: rviz/PointCloud2
+      Color Transformer: FlatColor
+      Color: 255; 255; 0
+      Enabled: true
+      Name: LabeledClusters
+      Size (m): 0.25
+      Style: Points
+      Topic: /obstacle_detector/cloud_labeled
+      Value: true
+    - Class: rviz/MarkerArray
+      Enabled: true
+      Name: BoundingBoxes
+      Topic: /obstacle_detector/jsk_bboxes
+      Value: true
+  Global Options:
+    Fixed Frame: PCD_DATA0
+    Background Color: 48; 48; 48
+  Tools:
+    - Class: rviz/Interact
+    - Class: rviz/MoveCamera
+  Value: true
+  Views:
+    Current:
+      Class: rviz/Orbit
+      Name: Current View
+      Distance: 40
+      Focal Point:
+        X: 10
+        Y: 0
+        Z: 0
+      Pitch: 0.35
+      Yaw: 3.14
+      Target Frame: <Fixed Frame>
+Window Geometry:
+  Height: 900
+  Width: 1400

@@ -1,75 +1,196 @@
-# travel:
+# =====================================================================
+# 80×1800 全景雷达配置（rosbag-0025 / rosbag-0060 / 0003-1-15）
+# 实测画像：采集系统输出组织化 80×1800 球面图像 @10Hz；每帧 25.5% 为 z≈0 占位点
+# （已由 remove_placeholder 剔除）；仰角谱连续覆盖 [-25°,+30°]；近场(4-6m)地面 z 实测
+# -1.63~-2.77（车停在不同高度的台面上），约 6-7m 外再低一层到 -3.4~-4.4；多层级地面
+#
+# 组织原则：同一功能的参数只写一次，并在注释里注明影响哪些算法。
+#   ① 雷达与处理范围     lidar:        离地高度、距离范围、线束、测量精度（多种算法共用）
+#   ② 输入过滤与跟踪     runtime:      占位点剔除、降采样、自车盒、地面精修、跟踪
+#   ③ 地面分割           ground_fit:   TGS 与 Patchwork++ 同名的拟合参数，放一起对照
+#                       fugseg: / tgs: / patchwork:   三种方法各自的专有参数
+#   ④ 聚类               cluster_size: 两种聚类共用的簇点数上下限
+#                       aos: / euclidean:             两种聚类各自的专有参数
+#   ⑤ 可行驶区域/pillar  grid:         两种栅格共用的分辨率；free_space: 可行驶区域专有参数
+#   ⑥ 图像融合           fusion:
+#   ⑦ 调试               debug:
+# 点云位姿、ROI、算法选择在 rviz 面板热调（cfg/obstacle_detector.cfg），不在此文件。
+# 标"可分项"的参数：各算法取值相同时写一个数；不同时分项写，default 表示其余算法共用的值，如
+#   max_range: {default: 60.0, tgs_aos: 100.0}
+# =====================================================================
+
+# ═══════════════════ ① 雷达与处理范围（多种算法共用，只在这里定义） ═══════════════════
 lidar:
-  min_range: 1.0
-  max_range: 80.0
+  # ---- 安装高度 ----
+  sensor_height: 1.8        # 雷达离地高度(m)，取车所在台面的实测值。影响：
+                            #   FugSeg —— 种子高度门限 z ≤ seed_height − sensor_height（填大会一个地面种子
+                            #             都选不出；填小只是种子起始半径外移，近场由反向传播补回）+ 初始倾角
+                            #   Patchwork++ —— 反射噪声下界 z < −sensor_height − 0.8、最内环种子下限；
+                            #             运行中每帧用数据自动更新，这里只是初值
+  # ---- 处理范围（可分项）----
+  # TGS：范围外的点不参与估计；TRAVEL 单独模式下这些点既不算地面也不进障碍物（被丢弃），
+  # UNION 模式下由另两种方法决定。FugSeg / Patchwork++：范围外的点直接判非地面
+  max_range: 80.0           # 最大处理距离(m)。影响：TGS、AOS（三角格/距离图像的覆盖范围）、
+                            #   FugSeg、Patchwork++（分区半径按它缩放）
+  min_range:                # 最小处理距离(m)。default 为 TGS、AOS、可行驶区域共用的值：
+    default: 1.0            #   更近的点不进入三角格/距离图像，也不作可行驶区域的障碍边界
+    fugseg: 0.5             #   FugSeg：极坐标格网起点
+    patchwork: 2.7          #   Patchwork++：最内环起点，分区半径按它缩放
+  # ---- 线束（AOS 按它建距离图像）----
+  vert_scan: 80             # 线数。影响：AOS
+  horz_scan: 1800           # 每转列数。影响：AOS
+  min_vert_angle: -27.0     # 垂直视场下界(度)。影响：AOS（行 ↔ 仰角映射）
+  max_vert_angle: 32.0      # 垂直视场上界(度)。影响：AOS
+  # 实测（rosbag-0025）：真实仰角谱 [-25°,+30°]（最低地面环 -25.0°→近场 5.7m，
+  # 最高远楼 +29.6°/63m）。原 [-15,+15] 会把 -25°~-15° 的近场光束钳进第 0 行
+  # 角表留空=均匀表。数据已被采集系统重采样为近连续仰角谱，均匀表覆盖实测 FOV 即可
+  # vert_angles: []         # 可选：真实垂直角表(度)，长度 = vert_scan 时替代均匀表。影响：AOS
+  # ---- 测量精度 / 强度（各被一种地面分割使用）----
+  range_accuracy: 0.02      # 测距精度 sigma(m)。影响：FugSeg（坡度判据按不确定度放宽）。
+                            #   KITTI 默认值，有雷达手册则按手册替换
+  hor_angle_accuracy: 0.009 # 水平测角精度 sigma(度)。影响：FugSeg。同上
+  ver_angle_accuracy: 0.033 # 垂直测角精度 sigma(度)。影响：FugSeg。同上
+  intensity_noise_thr: 50.0 # 噪声点强度上限（0~255 量程；官方默认 0.2 是 0~1 量程）。影响：Patchwork++（RNR 反射噪声剔除）
 
-  # See velodyne puck vlp 16 datasheet
-  vert_scan: 16
-  horz_scan: 1800
-  min_vert_angle: -15.0
-  max_vert_angle: 15.0
+# ═══════════════════ ② 输入过滤与跟踪 ═══════════════════
+runtime:
+  # ---- 输入过滤（所有算法的输入）----
+  remove_placeholder: true      # 剔除采集系统占位点(|z|<0.1mm 实测每帧~3.3万/25.5%；
+                                # 兼剔 |x|<1μm 竖线垃圾)
+  voxel_grid_size: 0.2          # 体素降采样尺寸(m)。影响：全部算法（降采样后的点数）
+  ego_min: [-1.5, -1.7, -1.0]   # 自车盒（传感器系，去车顶/车体），盒内点在降采样前剔除。
+  ego_max: [2.6, 1.7, -0.4]     # 影响：全部算法的输入；三种地面分割共用这一个定义
+  # ---- 地面精修（所有地面分割方法共用的后处理）----
+  ground_refine: true           # 地面高度图精修（捞回贴近局部地面的非地面点）。
+                                # 影响：FugSeg / TGS / Patchwork++ / UNION 的地面输出
+  ground_refine_threshold: 0.3  # 精修高度阈值(m)；低矮障碍被吸回地面时调小
+  # ---- 结构降级 ----
+  max_object_size: 0.0          # 超大簇不发框(0=禁用)。原 15m 会把外墙整簇删掉；
+                                # 若墙簇漂移伪目标复现可回调 30~50。影响：成框、跟踪、pillar
+  # ---- 跟踪库 object_tracker（移植自 cbb/移植版）：匈牙利关联 + UKF + SizeKF ----
+  use_tracking: true            # 跟踪总开关（仅图像融合可用时生效）
+  track_max_missed: 3           # 连续未匹配帧数上限(容忍遮挡)；库合法范围 [2,10]，越界回退默认 4
+  track_min_birth: 3            # 确认所需连续命中数，确认后才输出；库合法范围 [1,5]，越界回退默认 2
+  track_distance_threshold: 1.0 # 关联门控：中心距 / 两者较小最大边长 < 阈值才可匹配；库合法范围 [0.1,3.0]
 
+# ═══════════════════ ③ 地面分割 ═══════════════════
+# ---- TGS 与 Patchwork++ 同名同义的拟合参数，放在一起对照（可分项）。
+#      两家网格粒度不同（TGS 2m 三角格 / Patchwork++ CZM 分块）且各自调过参，取值不同的保持分项 ----
+ground_fit:
+  num_iter: 3                              # 每格/每块 PCA 拟合的迭代次数。影响：TGS、Patchwork++
+  num_lpr:      {tgs: 5, patchwork: 20}    # 最低点代表(LPR)个数：取这么多最低点的均值作初始地面高度。影响：TGS、Patchwork++
+  num_min_pts:  {tgs: 6, patchwork: 10}    # 每格/每块参与拟合的最少点数，不足则不做拟合。影响：TGS、Patchwork++
+  th_seeds:     {tgs: 0.5, patchwork: 0.3} # 种子点高度阈值(m)：低于 初始地面高度 + 该值 的点作种子。影响：TGS、Patchwork++
+  th_dist:      {tgs: 0.15, patchwork: 0.125}  # 内点距离阈值(m)：距拟合面小于该值判地面。影响：TGS、Patchwork++
+  # TGS 侧取值来自整包严格 A/B（2026-11-10 扫描）：num_min_pts 10→6、th_dist 0.125→0.15 后
+  # 泄漏 7.9%→2.5%，真障碍保有 3505→5219/帧（全场最高）；res 3.0/LCC 放宽泄漏更低
+  # 但吞障碍（保有 4010/2244），不采用。Patchwork++ 侧保持官方精度参数
+
+# ---- FugSeg 专有参数（github.com/Leo-YuLi/FugSeg，T-ITS 2026；FUGSEG / UNION 模式）。
+#      以下为论文跨 11 款雷达的固定值，一般不动；离地高度、处理范围、测量精度见 lidar: ----
+fugseg:
+  seed_height: 0.3          # 地面种子相对参考面的最大高度(m)（库内门限 = seed_height − lidar.sensor_height）
+  angular_resolution: 3.0   # 方位分段角(度)，段数 = 360 / 该值 = 120
+  bin_resolution: 1.0       # 径向格宽(m)
+  inlier_threshold: 0.15    # 点级地面判定高度阈值(m)，作用同 ground_fit.th_dist
+  dslope_max: 7.0           # 相邻格最大坡度变化(度)，作用同 tgs.th_normal / patchwork.uprightness_thr
+  gap_radial_max: 10.0      # 径向断档最大长度(m)，超过则停止向外传播
+
+# ---- TGS / TRAVEL 专有参数（TRAVEL / UNION 模式）。
+#      与 Patchwork++ 共用的拟合参数见 ground_fit:，处理范围见 lidar: ----
 tgs:
   resolution: 2.0
-  num_iter: 3
-  num_lpr: 5
-  num_min_pts: 10
-  th_seeds: 0.5
-  th_dist: 0.125
   th_outlier: 1.0
-  th_normal: 0.940
+  th_normal: 0.92      # 地面法向与 z 轴夹角的余弦下限（0.92 ≈ 23°），陡于此判非地面：陡坡/路缘可通行，坑壁/墙判非地面。
+                       # 对应 Patchwork++ uprightness_thr、FugSeg dslope_max
   th_weight: 100
   th_lcc_normal: 0.03
   th_lcc_planar: 0.1
   th_obstacle: 1.0
   refine_mode: true
-  visualization: true
 
+# ---- Patchwork++ / RGPF 专有参数（RGPF / UNION 模式）。
+#      与 TGS 共用的拟合参数见 ground_fit:，离地高度/处理范围/噪声强度见 lidar: ----
+patchwork:
+  th_seeds_v: 0.25           # 垂直结构（墙面/车身等）的种子高度阈值(m)。影响：RVPF
+  th_dist_v: 0.1             # 垂直结构厚度阈值(m)。影响：RVPF
+  uprightness_thr: 0.707     # 法向与 z 轴夹角的余弦下限（0.707 = 45°），直立度判据。
+                             # 对应 tgs.th_normal、fugseg.dslope_max
+  adaptive_seed_selection_margin: -1.2   # 最内环种子下限：z < margin × lidar.sensor_height 的点不作最低点代表
+  RNR_ver_angle_thr: -15.0   # 噪声光束仰角阈值(度)（RNR 三重条件之一）
+  enable_RNR: true           # 反射噪声剔除 RNR（强度阈值见 lidar.intensity_noise_thr）
+  enable_RVPF: true          # 垂直结构过滤 RVPF（用 th_seeds_v / th_dist_v）
+  enable_TGR: true           # 时序地面回捞 TGR
+  czm:
+    num_zones: 4
+    num_sectors_each_zone: [16, 32, 54, 32]
+    num_rings_each_zone: [2, 4, 4, 4]
+    elevation_thresholds:  [0.0, 0.0, 0.0, 0.0]   # GLE 自适应更新
+    flatness_thresholds:  [0.0, 0.0, 0.0, 0.0]    # GLE 自适应更新
+
+# ═══════════════════ ④ 聚类 ═══════════════════
+# ---- 两种聚类共用的簇点数上下限（可分项）：点数不在 [min, max] 内的簇直接丢弃 ----
+cluster_size:
+  min: 10                               # 影响：AOS、欧氏/自适应欧氏
+  max: {aos: 30000, euclidean: 5000}    # 影响：同上。两家上限原本不同，保持分项
+
+# ---- TRAVEL AOS 专有参数（默认聚类方法；面板 cluster_method=AOS）----
 aos:
   downsample: 1
-  th_horz_merg: 0.1 # 0.4 -> 0.8 because Vel16 is more sparse
-  th_vert_merg: 0.5
+  # 邻接阈值按实测分辨率推：行距 0.74°(80行/59°)、列距 0.2°(1800列)
+  th_horz_merg: 0.25       # 相邻列差≈r×0.0035 → 0.25 覆盖 ~70m（原 0.1 在 >25m 断链碎裂）
+  th_vert_merg: 0.8        # 相邻行差≈r×0.0129 → 0.8 覆盖 ~60m（原 0.5 只到 ~40m）
+  # 图搜索窗口（TRAVEL 默认 4/4/4/3 面向 16 线；80 行密集谱用大窗口保证连通）
   vert_scan_size: 10
   horz_scan_size: 20
   horz_skip_size: 20
   horz_extension_size: 10
-  min_cluster_size: 10
-  max_cluster_size: 30000
 
+# ---- 欧氏 / 距离自适应欧氏专有参数（面板 cluster_method=EUCLIDEAN / ADAPTIVE）----
+euclidean:
+  threshold: 0.6           # 聚类容差(m)，作用同 aos.th_horz_merg / th_vert_merg
+  range_gain: 0.02         # ADAPTIVE 距离增益：搜索半径=max(threshold, gain*距离)
+  track_guided: false      # track 引导聚合（confirmed track 预测范围内碎片簇合并）
 
-save_flag: true
+# ═══════════════════ ⑤ 可行驶区域 / pillar ═══════════════════
+grid:
+  resolution: 0.25     # 2D 栅格分辨率(m)。影响：可行驶区域栅格（free_space）、pillar 障碍栅格
 
-# patchworkpp:
+# 可行驶区域（移植自 byssZi/pointcloud2_to_occupancy）：非地面点 = 障碍边界，
+# 360 方向极角扫掠取每方向最近障碍，从传感器扫到 边界-0.5m 标记可行驶（OccupancyGrid 值 25）。
+# 近距盲区见 lidar.min_range.free_space，栅格分辨率见 grid.resolution
+free_space:
+  enabled: true
+  length: 100          # 半边长(m)：地图 2*length 见方，传感器居中
+  point_num: 360       # 极角方向数
+  min_height: 2.4      # 高于此高度(传感器系)的点不作边界（天桥/顶棚）
+  azimuth_min: -180.0  # 扫掠方位角范围(度)：360°全景雷达全覆盖
+  azimuth_max: 180.0
+  max_range: 0.0       # 额外径向上限(m)；0=不启用（已按 ROI 出射距离逐方向限制）
+  outlier_radius: 1.0  # 离群点滤波半径(m)
+  outlier_count: 5     # 离群点邻域最小点数
 
-sensor_height: 1.723
+# ═══════════════════ ⑥ 图像融合（TensorRT YOLO + 非地面点投影投票） ═══════════════════
+# rslidar 场景（0025/0060 包）无相机话题→自动降级：不跟踪、全部压 pillar
+# 有对应雷达-相机标定后把 image_topic/内参/外参替换即可启用。pillar 栅格分辨率见 grid.resolution
+fusion:
+  image_topic: /IMG_DATA0
+  onnx_path: /home/czj/catkin_ws/src/lidar_obstacle_detector/model/yolo11s-seg.onnx
+  plan_path: /home/czj/catkin_ws/src/lidar_obstacle_detector/model/yolo11s-seg.plan
+  camera_matrix: [1210.77,0,967.124,
+                  0,1231.93,495.761,
+                  0, 0, 1]
+  distort: [-0.391329,0.131656,0.003993,-0.000509,0.000000]
+  lidar2camera: [0.0157969,-0.999665,-0.0204816,-0.0597406,
+                 0.00976468,0.0206374,-0.999739,-0.200812,
+                 0.999828,0.0155928,0.0100874,0.118701,
+                 0, 0, 0, 1]
+  conf_thresh: 0.25
+  min_vote: 0.2                    # 簇内命中 mask 点数 / 簇总点数 的占比阈值（分母含FOV外点）
+  track_labels: [car, truck, bus, person]
+  max_image_age: 0.7
+  erosion_factor: 18
 
-mode: "czm"
-verbose: false   # To check effect of uprightness/elevation/flatness
-visualize: true  # Ground Likelihood Estimation is visualized
-
-# Ground Plane Fitting parameters
-num_iter: 3             # Number of iterations for ground plane estimation using PCA.
-num_lpr: 20             # Maximum number of points to be selected as lowest points representative.
-num_min_pts: 10         # Minimum number of points to be estimated as ground plane in each patch.
-th_seeds: 0.3           # threshold for lowest point representatives using in initial seeds selection of ground points.
-th_dist: 0.125          # threshold for thickenss of ground.
-th_seeds_v: 0.25        # threshold for lowest point representatives using in initial seeds selection of vertical structural points.
-th_dist_v: 0.1          # threshold for thickenss of vertical structure.
-max_r: 80.0             # max_range of ground estimation area
-min_r: 2.7              # min_range of ground estimation area
-uprightness_thr: 0.707  # threshold of uprightness using in Ground Likelihood Estimation(GLE). Please refer paper for more information about GLE.
-
-adaptive_seed_selection_margin: -1.2 # The points below the adaptive_seed_selection_margin * sensor_height are filtered
-czm:
-    num_zones: 4
-    num_sectors_each_zone: [16, 32, 54, 32]
-    num_rings_each_zone: [2, 4, 4, 4]
-    elevation_thresholds:  [0.0, 0.0, 0.0, 0.0] # threshold of elevation for each ring using in GLE. Those values are updated adaptively.
-    flatness_thresholds:  [0.0, 0.0, 0.0, 0.0]  # threshold of flatness for each ring using in GLE. Those values are updated adaptively.
-
-enable_RNR : true
-enable_RVPF : true
-enable_TGR : true
-
-RNR_ver_angle_thr : -15.0 # Noise points vertical angle threshold. Downward rays of LiDAR are more likely to generate severe noise points.
-RNR_intensity_thr : 0.2   # Noise points intensity threshold. The reflected points have relatively small intensity than others.
+# ═══════════════════ ⑦ 调试 ═══════════════════
+debug: false   # 打印/缓存调试信息。影响：Patchwork++（逐阶段打印）、AOS（各阶段耗时打印）、
+               # TGS（缓存可通行边，无其他输出）

@@ -1,0 +1,194 @@
+# =====================================================================
+# nuScenes 配置（sf_contiguous_1min.bag，/lidar_top + /image_front 前视相机）
+# 实测画像：Velodyne-32 顶部雷达，360°，仰角 [-30,+10]；键帧率 2Hz（500ms/帧），
+# 每帧为多点云累积 ~18.9 万点（字段 x,y,z,intensity,time），离地 ~1.5m（近场地面 z 中位 -1.47）；
+# 前视相机 bgr8 1600x900，与雷达时间戳零偏移（转换器已对齐）
+# 标定来源：cbb test_data nuScenes CAM_FRONT 投影矩阵 P 分解（K·[R|t]，重建误差 1.4e-9）
+#
+# 组织原则：同一功能的参数只写一次，并在注释里注明影响哪些算法。
+#   ① 雷达与处理范围     lidar:        离地高度、距离范围、线束、测量精度（多种算法共用）
+#   ② 输入过滤与跟踪     runtime:      占位点剔除、降采样、自车盒、地面精修、跟踪
+#   ③ 地面分割           ground_fit:   TGS 与 Patchwork++ 同名的拟合参数，放一起对照
+#                       fugseg: / tgs: / patchwork:   三种方法各自的专有参数
+#   ④ 聚类               cluster_size: 两种聚类共用的簇点数上下限
+#                       aos: / euclidean:             两种聚类各自的专有参数
+#   ⑤ 可行驶区域/pillar  grid:         两种栅格共用的分辨率；free_space: 可行驶区域专有参数
+#   ⑥ 图像融合           fusion:
+#   ⑦ 调试               debug:
+# 点云位姿、ROI、算法选择在 rviz 面板热调（cfg/obstacle_detector.cfg），不在此文件。
+# 标"可分项"的参数：各算法取值相同时写一个数；不同时分项写，default 表示其余算法共用的值，如
+#   max_range: {default: 60.0, tgs_aos: 100.0}
+# =====================================================================
+
+# ═══════════════════ ① 雷达与处理范围（多种算法共用，只在这里定义） ═══════════════════
+lidar:
+  # ---- 安装高度 ----
+  sensor_height: 1.5        # 雷达离地高度(m)，近场地面 z 实测中位 -1.47。影响：
+                            #   FugSeg —— 种子高度门限 z ≤ seed_height − sensor_height（填大会一个地面种子
+                            #             都选不出）+ 初始倾角
+                            #   Patchwork++ —— 反射噪声下界 z < −sensor_height − 0.8、最内环种子下限；
+                            #             运行中每帧用数据自动更新，这里只是初值
+  # ---- 处理范围（可分项）----
+  # TGS：范围外的点不参与估计；TRAVEL 单独模式下这些点既不算地面也不进障碍物（被丢弃），
+  # UNION 模式下由另两种方法决定。FugSeg / Patchwork++：范围外的点直接判非地面
+  max_range: 60.0           # 最大处理距离(m)（实测 r_max=67m，nuScenes 检测关注 ≤50m）。影响：TGS、AOS
+                            #   （三角格/距离图像的覆盖范围）、FugSeg、Patchwork++（分区半径按它缩放）
+  min_range:                # 最小处理距离(m)。各家默认值不同，分项保留：
+    tgs_aos: 1.5            #   TGS、AOS：更近的点不进入三角格/距离图像
+    fugseg: 0.5             #   FugSeg：极坐标格网起点
+    patchwork: 2.0          #   Patchwork++：最内环起点，分区半径按它缩放
+    free_space: 1.0         #   可行驶区域：更近的非地面点不作障碍边界
+  # ---- 线束（AOS 按它建距离图像）----
+  # Velodyne-32 线束表：32 线均匀 [-30,+10]（VLP-32C 标准 FOV）
+  vert_scan: 32             # 线数。影响：AOS
+  horz_scan: 2083           # 每转列数：20Hz 转速每转 ~2083 列。影响：AOS
+  min_vert_angle: -30.0     # 垂直视场下界(度)。影响：AOS（行 ↔ 仰角映射）
+  max_vert_angle: 10.0      # 垂直视场上界(度)。影响：AOS
+  # vert_angles: []         # 可选：真实垂直角表(度)，长度 = vert_scan 时替代均匀表。影响：AOS
+  # ---- 测量精度 / 强度（各被一种地面分割使用）----
+  range_accuracy: 0.02      # 测距精度 sigma(m)。影响：FugSeg（坡度判据按不确定度放宽）。
+                            #   KITTI 默认值，32 线有手册则按手册替换
+  hor_angle_accuracy: 0.009 # 水平测角精度 sigma(度)。影响：FugSeg。同上
+  ver_angle_accuracy: 0.033 # 垂直测角精度 sigma(度)。影响：FugSeg。同上
+  intensity_noise_thr: 50.0 # 噪声点强度上限（nuScenes intensity 0~255 量程；官方默认 0.2 是 0~1 量程）。
+                            #   影响：Patchwork++（RNR 反射噪声剔除）。离地 1.5m：地面在 -30°~-8° 光束内，不受影响
+
+# ═══════════════════ ② 输入过滤与跟踪 ═══════════════════
+runtime:
+  # ---- 输入过滤（所有算法的输入）----
+  remove_placeholder: true      # nuScenes 无占位点，条件不会误伤（保留统一结构）
+  voxel_grid_size: 0.2          # 体素降采样尺寸(m)；18.9 万点/帧降采样至 ~5 万。影响：全部算法
+  ego_min: [0.0, 0.0, 0.0]      # nuScenes 点云已自车裁剪，零尺寸盒=不过滤。影响：全部算法的输入
+  ego_max: [0.0, 0.0, 0.0]
+  # ---- 地面精修（所有地面分割方法共用的后处理）----
+  ground_refine: true           # 地面高度图精修（捞回贴近局部地面的非地面点）。
+                                # 影响：FugSeg / TGS / Patchwork++ / UNION 的地面输出
+  ground_refine_threshold: 0.3  # 精修高度阈值(m)；低矮障碍被吸回地面时调小
+  # ---- 结构降级 ----
+  max_object_size: 0.0          # 超大簇不发框(0=禁用)。影响：成框、跟踪、pillar
+  # ---- 跟踪库 object_tracker（移植自 cbb/移植版）：匈牙利关联 + UKF + SizeKF ----
+  # 2Hz 键帧率：阈值按秒折算
+  use_tracking: true            # 跟踪总开关（仅图像融合可用时生效）
+  track_max_missed: 4           # 2s 遮挡容忍；库合法范围 [2,10]，越界回退默认 4
+  track_min_birth: 2            # 确认所需连续命中数，确认后才输出；库合法范围 [1,5]，越界回退默认 2
+  track_distance_threshold: 1.0 # 关联门控：中心距 / 两者较小最大边长 < 阈值才可匹配；库合法范围 [0.1,3.0]
+
+# ═══════════════════ ③ 地面分割 ═══════════════════
+# ---- TGS 与 Patchwork++ 同名同义的拟合参数，放在一起对照（可分项）。
+#      两家网格粒度不同（TGS 2m 三角格 / Patchwork++ CZM 分块）且各自调过参，取值不同的保持分项 ----
+ground_fit:
+  num_iter: 3                              # 每格/每块 PCA 拟合的迭代次数。影响：TGS、Patchwork++
+  num_lpr:      {tgs: 5, patchwork: 20}    # 最低点代表(LPR)个数：取这么多最低点的均值作初始地面高度。影响：TGS、Patchwork++
+  num_min_pts:  {tgs: 6, patchwork: 10}    # 每格/每块参与拟合的最少点数，不足则不做拟合。影响：TGS、Patchwork++
+  th_seeds:     {tgs: 0.5, patchwork: 0.3} # 种子点高度阈值(m)：低于 初始地面高度 + 该值 的点作种子。影响：TGS、Patchwork++
+  th_dist:      {tgs: 0.15, patchwork: 0.125}  # 内点距离阈值(m)：距拟合面小于该值判地面。影响：TGS、Patchwork++
+
+# ---- FugSeg 专有参数（github.com/Leo-YuLi/FugSeg，T-ITS 2026；FUGSEG / UNION 模式）。
+#      以下为论文跨 11 款雷达的固定值，一般不动；离地高度、处理范围、测量精度见 lidar: ----
+fugseg:
+  seed_height: 0.3          # 地面种子相对参考面的最大高度(m)（库内门限 = seed_height − lidar.sensor_height）
+  angular_resolution: 3.0   # 方位分段角(度)，段数 = 360 / 该值 = 120
+  bin_resolution: 1.0       # 径向格宽(m)
+  inlier_threshold: 0.15    # 点级地面判定高度阈值(m)，作用同 ground_fit.th_dist
+  dslope_max: 7.0           # 相邻格最大坡度变化(度)，作用同 tgs.th_normal / patchwork.uprightness_thr
+  gap_radial_max: 10.0      # 径向断档最大长度(m)，超过则停止向外传播
+
+# ---- TGS / TRAVEL 专有参数（TRAVEL / UNION 模式）。
+#      与 Patchwork++ 共用的拟合参数见 ground_fit:，处理范围见 lidar: ----
+tgs:
+  resolution: 2.0
+  th_outlier: 1.0
+  th_normal: 0.92      # 地面法向与 z 轴夹角的余弦下限（0.92 ≈ 23°），陡于此判非地面。
+                       # 对应 Patchwork++ uprightness_thr、FugSeg dslope_max
+  th_weight: 100
+  th_lcc_normal: 0.03
+  th_lcc_planar: 0.1
+  th_obstacle: 1.0
+  refine_mode: true
+
+# ---- Patchwork++ / RGPF 专有参数（RGPF / UNION 模式）。
+#      与 TGS 共用的拟合参数见 ground_fit:，离地高度/处理范围/噪声强度见 lidar: ----
+patchwork:
+  th_seeds_v: 0.25           # 垂直结构（墙面/车身等）的种子高度阈值(m)。影响：RVPF
+  th_dist_v: 0.1             # 垂直结构厚度阈值(m)。影响：RVPF
+  uprightness_thr: 0.707     # 法向与 z 轴夹角的余弦下限（0.707 = 45°），直立度判据。
+                             # 对应 tgs.th_normal、fugseg.dslope_max
+  adaptive_seed_selection_margin: -1.2   # 最内环种子下限：z < margin × lidar.sensor_height 的点不作最低点代表
+  RNR_ver_angle_thr: -15.0   # 噪声光束仰角阈值(度)（RNR 三重条件之一）
+  enable_RNR: true           # 反射噪声剔除 RNR（强度阈值见 lidar.intensity_noise_thr）
+  enable_RVPF: true          # 垂直结构过滤 RVPF（用 th_seeds_v / th_dist_v）
+  enable_TGR: true           # 时序地面回捞 TGR
+  czm:
+    num_zones: 4
+    num_sectors_each_zone: [16, 32, 54, 32]
+    num_rings_each_zone: [2, 4, 4, 4]
+    elevation_thresholds:  [0.0, 0.0, 0.0, 0.0]   # GLE 自适应更新
+    flatness_thresholds:  [0.0, 0.0, 0.0, 0.0]    # GLE 自适应更新
+
+# ═══════════════════ ④ 聚类 ═══════════════════
+# ---- 两种聚类共用的簇点数上下限（可分项）：点数不在 [min, max] 内的簇直接丢弃 ----
+cluster_size:
+  min: 10                               # 影响：AOS、欧氏/自适应欧氏
+  max: {aos: 60000, euclidean: 10000}   # 影响：同上。18.9 万点/帧累积云，大簇上限放宽；两家原本不同，保持分项
+
+# ---- TRAVEL AOS 专有参数（默认聚类方法；面板 cluster_method=AOS）----
+aos:
+  downsample: 1
+  # 32 行(2.5°行距)、2083 列(0.173°列距)
+  th_horz_merg: 0.25       # 相邻列差 40m≈0.12m
+  th_vert_merg: 0.8        # 相邻行差 40m≈1.7m；累积云较密，0.8 够连通
+  # 32 行小图：窗口适当收窄
+  vert_scan_size: 6
+  horz_scan_size: 12
+  horz_skip_size: 12
+  horz_extension_size: 6
+
+# ---- 欧氏 / 距离自适应欧氏专有参数（面板 cluster_method=EUCLIDEAN / ADAPTIVE）----
+euclidean:
+  threshold: 0.6           # 聚类容差(m)，作用同 aos.th_horz_merg / th_vert_merg
+  range_gain: 0.02         # ADAPTIVE 距离增益
+  track_guided: false      # track 引导聚合
+
+# ═══════════════════ ⑤ 可行驶区域 / pillar ═══════════════════
+grid:
+  resolution: 0.25     # 2D 栅格分辨率(m)。影响：可行驶区域栅格（free_space）、pillar 障碍栅格
+
+# 可行驶区域（移植自 byssZi/pointcloud2_to_occupancy）：非地面点 = 障碍边界，
+# 360 方向极角扫掠取每方向最近障碍，从传感器扫到 边界-0.5m 标记可行驶（OccupancyGrid 值 25）。
+# 近距盲区见 lidar.min_range.free_space，栅格分辨率见 grid.resolution
+free_space:
+  enabled: true
+  length: 100          # 半边长(m)
+  point_num: 360       # 极角方向数
+  min_height: 2.4      # 高于此高度(传感器系)的点不作边界（天桥/顶棚）
+  azimuth_min: -180.0  # 360° 雷达全向扫掠
+  azimuth_max: 180.0
+  max_range: 0.0       # 额外径向上限(m)；0=不启用
+  outlier_radius: 1.0  # 离群点滤波半径(m)
+  outlier_count: 5     # 离群点邻域最小点数
+
+# ═══════════════════ ⑥ 图像融合（TensorRT YOLO + 非地面点投影投票） ═══════════════════
+# 前视相机 /image_front；标定为 cbb test_data nuScenes CAM_FRONT 投影矩阵分解值
+# （若此包实际车辆标定不同，替换 camera_matrix / lidar2camera 即可，相机画面验证对齐）。
+# pillar 栅格分辨率见 grid.resolution
+fusion:
+  image_topic: /image_front
+  onnx_path: /home/czj/catkin_ws/src/lidar_obstacle_detector/model/yolo11s-seg.onnx
+  plan_path: /home/czj/catkin_ws/src/lidar_obstacle_detector/model/yolo11s-seg.plan
+  camera_matrix: [1252.813, 0, 826.588,
+                  0, 1252.813, 469.985,
+                  0, 0, 1]         # fx,fy,cx,cy（1600x900）
+  distort: [0, 0, 0, 0, 0]         # P 矩阵分解不含畸变（nuScenes 常按已校正处理）
+  lidar2camera: [0.99988, 0.012233, -0.009492, -0.002301,
+                 -0.010138, 0.053905, -0.998495, -0.355096,
+                 -0.011702, 0.998471, 0.054022, -0.425204,
+                 0, 0, 0, 1]       # 4x4 行优先（点云系→相机系）
+  conf_thresh: 0.25                # YOLO 置信度阈值
+  min_vote: 0.05                   # 簇内命中 mask 点数 / 簇总点数 的占比阈值（分母含FOV外点）
+  track_labels: [car, truck, bus, person]  # 允许进跟踪的类别，其余簇压 pillar
+  max_image_age: 0.5               # 图像与点云时间差上限(s)
+  erosion_factor: 18               # mask 面积自适应腐蚀因子，0=禁用
+
+# ═══════════════════ ⑦ 调试 ═══════════════════
+debug: false   # 打印/缓存调试信息。影响：Patchwork++（逐阶段打印）、AOS（各阶段耗时打印）、
+               # TGS（缓存可通行边，无其他输出）

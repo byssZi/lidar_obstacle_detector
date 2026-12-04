@@ -1,76 +1,26 @@
-#ifndef COMMON_H
-#define COMMON_H
+// TRAVEL 公共工具实现（github.com/url-kaist/TRAVEL 的 src/common/common.cpp）
+#include "travel/common.h"
 
-#include "math.h"
 #include <sstream>
-#include <vector>
-#include <map>
 #include <iostream>
-
-#include <tf/tf.h>
-
-#include <pcl/common/common.h>
-#include <pcl/common/transforms.h>
-#include <pcl_ros/point_cloud.h>
-#include <pcl/filters/filter.h>
-#include <pcl/point_types.h>
-#include <pcl/common/centroid.h>
-#include <pcl_conversions/pcl_conversions.h>
-#include <pcl/filters/voxel_grid.h>
-#include <pcl/filters/passthrough.h>
-#include <pcl/kdtree/kdtree_flann.h>
-#include <pcl/filters/extract_indices.h>
-#include <pcl/io/pcd_io.h>
-
 #include <fstream>
-// CLASSES
-#define SENSOR_HEIGHT 1.73
 
-#define UNLABELED 0
-#define OUTLIER 1
-#define NUM_ALL_CLASSES 34
-#define ROAD 40
-#define PARKING 44
-#define SIDEWALKR 48
-#define OTHER_GROUND 49
-#define BUILDING 50
-#define FENSE 51
-#define LANE_MARKING 60
-#define VEGETATION 70
-#define TERRAIN 72
-
-#define TRUEPOSITIVE 3
-#define TRUENEGATIVE 2
-#define FALSEPOSITIVE 1
-#define FALSENEGATIVE 0
-
-int NUM_ZEROS = 5;
+#include <pcl/io/pcd_io.h>
 
 using namespace std;
 
+int NUM_ZEROS = 5;
+
 double VEGETATION_THR = - SENSOR_HEIGHT * 3 / 4;
-  /** Euclidean Velodyne coordinate, including intensity and ring number, and label. */
-struct PointXYZILID
-{
-  PCL_ADD_POINT4D;                    // quad-word XYZ
-  float    intensity;                 ///< laser intensity reading
-  uint16_t label;                     ///< point label
-  uint16_t id;
-  EIGEN_MAKE_ALIGNED_OPERATOR_NEW     // ensure proper alignment
-} EIGEN_ALIGN16;
 
-// Register custom point struct according to PCL
-POINT_CLOUD_REGISTER_POINT_STRUCT(PointXYZILID,
-                                  (float, x, x)
-                                  (float, y, y)
-                                  (float, z, z)
-                                  (float, intensity, intensity)
-                                  (std::uint16_t, label, label)
-                                  (std::uint16_t, id, id))
-
+std::vector<int> outlier_classes = {UNLABELED, OUTLIER};
+std::vector<int> ground_classes = {ROAD, PARKING, SIDEWALKR, OTHER_GROUND, LANE_MARKING, VEGETATION, TERRAIN};
+std::vector<int> ground_classes_except_terrain = {ROAD, PARKING, SIDEWALKR, OTHER_GROUND, LANE_MARKING};
+std::vector<int> traversable_ground_classes = {ROAD, PARKING, LANE_MARKING, OTHER_GROUND};
 
 void PointXYZILID2XYZI(pcl::PointCloud<PointXYZILID>& src,
-                       pcl::PointCloud<pcl::PointXYZI>::Ptr dst){
+                       pcl::PointCloud<pcl::PointXYZI>::Ptr dst)
+{
   dst->points.clear();
   for (const auto &pt: src.points){
     pcl::PointXYZI pt_xyzi;
@@ -81,12 +31,9 @@ void PointXYZILID2XYZI(pcl::PointCloud<PointXYZILID>& src,
     dst->points.push_back(pt_xyzi);
   }
 }
-std::vector<int> outlier_classes = {UNLABELED, OUTLIER};
-std::vector<int> ground_classes = {ROAD, PARKING, SIDEWALKR, OTHER_GROUND, LANE_MARKING, VEGETATION, TERRAIN};
-std::vector<int> ground_classes_except_terrain = {ROAD, PARKING, SIDEWALKR, OTHER_GROUND, LANE_MARKING};
-std::vector<int> traversable_ground_classes = {ROAD, PARKING, LANE_MARKING, OTHER_GROUND};
 
-int count_num_ground(const pcl::PointCloud<PointXYZILID>& pc){
+int count_num_ground(const pcl::PointCloud<PointXYZILID>& pc)
+{
   int num_ground = 0;
 
   std::vector<int>::iterator iter;
@@ -104,7 +51,8 @@ int count_num_ground(const pcl::PointCloud<PointXYZILID>& pc){
   return num_ground;
 }
 
-int count_num_ground_without_vegetation(const pcl::PointCloud<PointXYZILID>& pc){
+int count_num_ground_without_vegetation(const pcl::PointCloud<PointXYZILID>& pc)
+{
   int num_ground = 0;
 
   std::vector<int>::iterator iter;
@@ -120,7 +68,8 @@ int count_num_ground_without_vegetation(const pcl::PointCloud<PointXYZILID>& pc)
   return num_ground;
 }
 
-std::map<int, int> set_initial_gt_counts(std::vector<int>& gt_classes){
+std::map<int, int> set_initial_gt_counts(std::vector<int>& gt_classes)
+{
   map<int, int> gt_counts;
   for (int i = 0; i< gt_classes.size(); ++i){
     gt_counts.insert(pair<int,int>(gt_classes.at(i), 0));
@@ -128,7 +77,8 @@ std::map<int, int> set_initial_gt_counts(std::vector<int>& gt_classes){
   return gt_counts;
 }
 
-std::map<int, int> count_num_each_class(const pcl::PointCloud<PointXYZILID>& pc){
+std::map<int, int> count_num_each_class(const pcl::PointCloud<PointXYZILID>& pc)
+{
   int num_ground = 0;
   auto gt_counts = set_initial_gt_counts(ground_classes);
   std::vector<int>::iterator iter;
@@ -146,7 +96,8 @@ std::map<int, int> count_num_each_class(const pcl::PointCloud<PointXYZILID>& pc)
   return gt_counts;
 }
 
-int count_num_outliers(const pcl::PointCloud<PointXYZILID>& pc){
+int count_num_outliers(const pcl::PointCloud<PointXYZILID>& pc)
+{
   int num_outliers = 0;
 
   std::vector<int>::iterator iter;
@@ -160,8 +111,8 @@ int count_num_outliers(const pcl::PointCloud<PointXYZILID>& pc){
   return num_outliers;
 }
 
-
-void discern_ground(const pcl::PointCloud<PointXYZILID>& src, pcl::PointCloud<PointXYZILID>& ground, pcl::PointCloud<PointXYZILID>& non_ground){
+void discern_ground(const pcl::PointCloud<PointXYZILID>& src, pcl::PointCloud<PointXYZILID>& ground, pcl::PointCloud<PointXYZILID>& non_ground)
+{
   ground.clear();
   non_ground.clear();
   std::vector<int>::iterator iter;
@@ -180,7 +131,8 @@ void discern_ground(const pcl::PointCloud<PointXYZILID>& src, pcl::PointCloud<Po
   }
 }
 
-void discern_ground_without_vegetation(const pcl::PointCloud<PointXYZILID>& src, pcl::PointCloud<PointXYZILID>& ground, pcl::PointCloud<PointXYZILID>& non_ground){
+void discern_ground_without_vegetation(const pcl::PointCloud<PointXYZILID>& src, pcl::PointCloud<PointXYZILID>& ground, pcl::PointCloud<PointXYZILID>& non_ground)
+{
   ground.clear();
   non_ground.clear();
   std::vector<int>::iterator iter;
@@ -195,12 +147,12 @@ void discern_ground_without_vegetation(const pcl::PointCloud<PointXYZILID>& src,
   }
 }
 
-
 void calculate_precision_recall(const pcl::PointCloud<PointXYZILID>& pc_curr,
                                 pcl::PointCloud<PointXYZILID>& ground_estimated,
                                 double & precision,
                                 double& recall,
-                                bool consider_outliers=true){
+                                bool consider_outliers)
+{
 
   int num_ground_est = ground_estimated.points.size();
   int num_ground_gt = count_num_ground(pc_curr);
@@ -219,7 +171,8 @@ void calculate_precision_recall_without_vegetation(const pcl::PointCloud<PointXY
                                                    pcl::PointCloud<PointXYZILID>& ground_estimated,
                                                    double & precision,
                                                    double& recall,
-                                                   bool consider_outliers=true){
+                                                   bool consider_outliers)
+{
   int num_veg = 0;
   for (auto const& pt: ground_estimated.points)
   {
@@ -239,8 +192,8 @@ void calculate_precision_recall_without_vegetation(const pcl::PointCloud<PointXY
   }
 }
 
-
-void save_all_labels(const pcl::PointCloud<PointXYZILID>& pc, string ABS_DIR, string seq, int count){
+void save_all_labels(const pcl::PointCloud<PointXYZILID>& pc, string ABS_DIR, string seq, int count)
+{
 
   std::string count_str = std::to_string(count);
   std::string count_str_padded = std::string(NUM_ZEROS - count_str.length(), '0') + count_str;
@@ -297,7 +250,8 @@ void save_all_labels(const pcl::PointCloud<PointXYZILID>& pc, string ABS_DIR, st
 
 void save_all_accuracy(const pcl::PointCloud<PointXYZILID>& pc_curr,
                       pcl::PointCloud<PointXYZILID>& ground_estimated, string acc_filename,
-                      double& accuracy, map<int, int>&pc_curr_gt_counts, map<int, int>&g_est_gt_counts){
+                      double& accuracy, map<int, int>&pc_curr_gt_counts, map<int, int>&g_est_gt_counts)
+{
 
 
 //  std::cout<<"debug: "<<acc_filename<<std::endl;
@@ -329,7 +283,8 @@ void save_all_accuracy(const pcl::PointCloud<PointXYZILID>& pc_curr,
 
 void pc2pcdfile(const pcl::PointCloud<PointXYZILID>& TP, const pcl::PointCloud<PointXYZILID>& FP,
                 const pcl::PointCloud<PointXYZILID>& FN, const pcl::PointCloud<PointXYZILID>& TN,
-                std::string pcd_filename){
+                std::string pcd_filename)
+{
   pcl::PointCloud<pcl::PointXYZI> pc_out;
 
   for (auto const pt: TP.points){
@@ -361,6 +316,3 @@ void pc2pcdfile(const pcl::PointCloud<PointXYZILID>& TP, const pcl::PointCloud<P
   pcl::io::savePCDFileASCII(pcd_filename, pc_out);
 
 }
-
-
-#endif

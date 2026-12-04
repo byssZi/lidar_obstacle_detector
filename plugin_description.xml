@@ -1,0 +1,7 @@
+<library path="lib/libobstacle_reconfigure_panel">
+  <class name="lidar_obstacle_detector/ObstacleReconfigurePanel"
+         type="lidar_obstacle_detector::ObstacleReconfigurePanel"
+         base_class_type="rviz::Panel">
+    <description>障碍物检测参数面板：点云位姿/ROI/算法并行选择，经 dynamic_reconfigure 实时下发（内嵌替代 rqt_reconfigure）</description>
+  </class>
+</library>

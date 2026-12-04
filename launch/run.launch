@@ -1,21 +1,38 @@
 <?xml version="1.0"?>
 <launch>
+  <!-- 默认：速腾M1（zhenkong_loop.bag），直接 roslaunch lidar_obstacle_detector run.launch
+       切回 80×1800 全景雷达（rosbag-0025/0060）——param_file 需绝对路径或 rospack 展开：
+       roslaunch lidar_obstacle_detector run.launch \
+         param_file:=$(rospack find lidar_obstacle_detector)/cfg/rslidar.yaml \
+         lidar_topic:=/PCD_DATA0 frame:=PCD_DATA0 \
+         rviz_config:=$(rospack find lidar_obstacle_detector)/rviz/obstacle_detector.rviz
+       （bag 回放另开终端：rosbag play 加 clock 与 topics 选项，话题名不带前导斜杠；
+       　回放时需 rosparam set /use_sim_time true，实时雷达不用） -->
+  <arg name="param_file"  default="$(find lidar_obstacle_detector)/cfg/rslidar.yaml"/>
+  <arg name="lidar_topic" default="/PCD_DATA0"/>
+  <arg name="frame"       default="PCD_DATA0"/>
+  <arg name="rviz_config" default="$(find lidar_obstacle_detector)/rviz/obstacle_detector.rviz"/>
 
-  <rosparam file="$(find lidar_obstacle_detector)/cfg/rslidar.yaml" command="load" />
+  <rosparam file="$(arg param_file)" command="load" />
   <node name="obstacle_detector_node" pkg="lidar_obstacle_detector" type="obstacle_detector_node" output="screen">
     <!-- Input Topic Names -->
-    <param name="lidar_points_topic"                  value="/middle/rslidar_points"/>  #/carla/ego_vehicle/MyLidar
+    <param name="lidar_points_topic"                  value="$(arg lidar_topic)"/>  #/carla/ego_vehicle/MyLidar
     <!-- Output Topic Names -->
     <param name="cloud_ground_topic"                  value="obstacle_detector/cloud_ground"/>
     <param name="cloud_clusters_topic"                value="obstacle_detector/cloud_clusters"/>
+    <param name="cloud_labeled_topic"                 value="obstacle_detector/cloud_labeled"/>
     <param name="jsk_bboxes_topic"                    value="obstacle_detector/jsk_bboxes"/>
+    <param name="boxes_id_topic"                      value="obstacle_detector/bounding_boxes_id"/>
+    <param name="boxes_hull_topic"                    value="obstacle_detector/bounding_boxes_hull"/>
+    <param name="drivable_area_topic"                 value="obstacle_detector/drivable_area"/>
     <param name="autoware_objects_topic"              value="/autoware_tracker/cluster/objects"/>
     <!-- Parameters -->
-    <param name="bbox_target_frame"                   value="rslidar"/> #ego_vehicle/MyLidar
+    <param name="bbox_target_frame"                   value="$(arg frame)"/> #ego_vehicle/MyLidar
   </node>
 
-  <!-- Dynamic Reconfigure GUI -->
-  <node name="rqt_reconfigure" pkg="rqt_reconfigure" type="rqt_reconfigure" output="screen" />
+  <!-- Visualization: 自动加载专用 rviz 配置（内嵌参数面板 ObstacleReconfigurePanel，
+       替代原 rqt_reconfigure 独立窗口，不再需要单独的 rqt 进程） -->
+  <node name="rviz" pkg="rviz" type="rviz" args="-d $(arg rviz_config)" output="screen"/>
 
 
 </launch>

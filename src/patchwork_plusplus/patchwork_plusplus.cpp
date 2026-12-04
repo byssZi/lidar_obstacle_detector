@@ -1,29 +1,14 @@
-#ifndef PATCHWORKPP_H
-#define PATCHWORKPP_H
+// Patchwork++ 地面分割实现（github.com/url-kaist/patchwork-plusplus-ros）。
+// 类模板 PatchWorkpp<PointT> 的成员定义；文件末尾对 PointXYZILID 显式实例化
+#include "patchwork_plusplus/patchwork_plusplus.h"
 
-#include <sensor_msgs/PointCloud2.h>
-#include <ros/ros.h>
-//#include <jsk_recognition_msgs/PolygonArray.h>
-#include <Eigen/Dense>
 #include <boost/format.hpp>
-#include <numeric>
-#include <queue>
-#include <mutex>
+#include <pcl/common/centroid.h>  // pcl::computeMeanAndCovarianceMatrix（原先经 utils.hpp 间接包含）
 
-#include "utils.hpp"
-
-#define MARKER_Z_VALUE -2.2
-#define UPRIGHT_ENOUGH 0.55
-#define FLAT_ENOUGH 0.2
-#define TOO_HIGH_ELEVATION 0.0
-#define TOO_TILTED 1.0
-
-#define NUM_HEURISTIC_MAX_PTS_IN_PATCH 3000
+#include "lidar_obstacle_detector/point_types.h"
 
 using Eigen::MatrixXf;
-using Eigen::JacobiSVD;
 using Eigen::VectorXf;
-
 using namespace std;
 
 /*
@@ -33,264 +18,121 @@ template <typename PointT>
 bool point_z_cmp(PointT a, PointT b) { return a.z < b.z; }
 
 template <typename PointT>
-struct RevertCandidate
+PatchWorkpp<PointT>::PatchWorkpp(ros::NodeHandle *nh) : node_handle_(*nh)
 {
-    int concentric_idx;
-    int sector_idx;
-    double ground_flatness;
-    double line_variable;
-    Eigen::Vector4f pc_mean;
-    pcl::PointCloud<PointT> regionwise_ground;
+    // Init ROS related
+    ROS_INFO("Inititalizing PatchWork++...");
 
-    RevertCandidate(int _c_idx, int _s_idx, double _flatness, double _line_var, Eigen::Vector4f _pc_mean, pcl::PointCloud<PointT> _ground)
-     : concentric_idx(_c_idx), sector_idx(_s_idx), ground_flatness(_flatness), line_variable(_line_var), pc_mean(_pc_mean), regionwise_ground(_ground) {}
-};
+    // 与其他算法共用的参数：雷达离地高度 lidar:sensor_height、处理范围 lidar:min_range/max_range、
+    // 地面拟合 ground_fit:*、噪声强度 lidar:intensity_noise_thr、调试开关 debug
+    //（各参数含义与影响范围见 cfg/*.yaml）。专有参数在 patchwork: 段
+    node_handle_.param("/debug", verbose_, false);
 
-template <typename PointT>
-class PatchWorkpp {
+    node_handle_.param("/lidar/sensor_height", sensor_height_, 1.723);
+    num_iter_    = lidar_obstacle_detector::params::getFor<int>(node_handle_, "/ground_fit/num_iter", "patchwork", 3);
+    num_lpr_     = lidar_obstacle_detector::params::getFor<int>(node_handle_, "/ground_fit/num_lpr", "patchwork", 20);
+    num_min_pts_ = lidar_obstacle_detector::params::getFor<int>(node_handle_, "/ground_fit/num_min_pts", "patchwork", 10);
+    th_seeds_    = lidar_obstacle_detector::params::getFor<double>(node_handle_, "/ground_fit/th_seeds", "patchwork", 0.4);
+    th_dist_     = lidar_obstacle_detector::params::getFor<double>(node_handle_, "/ground_fit/th_dist", "patchwork", 0.3);
+    node_handle_.param("/patchwork/th_seeds_v", th_seeds_v_, 0.4);
+    node_handle_.param("/patchwork/th_dist_v", th_dist_v_, 0.3);
+    max_range_   = lidar_obstacle_detector::params::getFor<double>(node_handle_, "/lidar/max_range", "patchwork", 80.0);
+    min_range_   = lidar_obstacle_detector::params::getFor<double>(node_handle_, "/lidar/min_range", "patchwork", 2.7);
+    node_handle_.param("/patchwork/uprightness_thr", uprightness_thr_, 0.5);
+    node_handle_.param("/patchwork/adaptive_seed_selection_margin", adaptive_seed_selection_margin_, -1.1);
+    node_handle_.param("/patchwork/RNR_ver_angle_thr", RNR_ver_angle_thr_, -15.0);
+    node_handle_.param("/lidar/intensity_noise_thr", RNR_intensity_thr_, 0.2);
+    node_handle_.param("/patchwork/max_flatness_storage", max_flatness_storage_, 1000);
+    node_handle_.param("/patchwork/max_elevation_storage", max_elevation_storage_, 1000);
+    node_handle_.param("/patchwork/enable_RNR", enable_RNR_, true);
+    node_handle_.param("/patchwork/enable_RVPF", enable_RVPF_, true);
+    node_handle_.param("/patchwork/enable_TGR", enable_TGR_, true);
 
-public:
-    typedef std::vector<pcl::PointCloud<PointT>> Ring;
-    typedef std::vector<Ring> Zone;
+    ROS_INFO("Sensor Height: %f", sensor_height_);
+    ROS_INFO("Num of Iteration: %d", num_iter_);
+    ROS_INFO("Num of LPR: %d", num_lpr_);
+    ROS_INFO("Num of min. points: %d", num_min_pts_);
+    ROS_INFO("Seeds Threshold: %f", th_seeds_);
+    ROS_INFO("Distance Threshold: %f", th_dist_);
+    ROS_INFO("Max. range:: %f", max_range_);
+    ROS_INFO("Min. range:: %f", min_range_);
+    ROS_INFO("Normal vector threshold: %f", uprightness_thr_);
+    ROS_INFO("adaptive_seed_selection_margin: %f", adaptive_seed_selection_margin_);
 
-    PatchWorkpp() {};
+    // CZM denotes 'Concentric Zone Model'. Please refer to our paper
+    node_handle_.param("/patchwork/czm/num_zones", num_zones_, 4);
+    node_handle_.param("/patchwork/czm/num_sectors_each_zone", num_sectors_each_zone_, vector<int>());
+    node_handle_.param("/patchwork/czm/num_rings_each_zone", num_rings_each_zone_, vector<int>());
+    node_handle_.param("/patchwork/czm/elevation_thresholds", elevation_thr_, vector<double>());
+    node_handle_.param("/patchwork/czm/flatness_thresholds", flatness_thr_, vector<double>());
+    std::cout<<"num_sectors_each_zone_ = "<<num_sectors_each_zone_.size()<<std::endl;
+    std::cout<<"elevation_thresholds = "<<elevation_thr_.size()<<std::endl;
 
-    PatchWorkpp(ros::NodeHandle *nh) : node_handle_(*nh) {
-        // Init ROS related
-        ROS_INFO("Inititalizing PatchWork++...");
+    ROS_INFO("Num. zones: %d", num_zones_);
 
-        node_handle_.param("verbose", verbose_, false);
-
-        node_handle_.param("sensor_height", sensor_height_, 1.723);
-        node_handle_.param("num_iter", num_iter_, 3);
-        node_handle_.param("num_lpr", num_lpr_, 20);
-        node_handle_.param("num_min_pts", num_min_pts_, 10);
-        node_handle_.param("th_seeds", th_seeds_, 0.4);
-        node_handle_.param("th_dist", th_dist_, 0.3);
-        node_handle_.param("th_seeds_v", th_seeds_v_, 0.4);
-        node_handle_.param("th_dist_v", th_dist_v_, 0.3);
-        node_handle_.param("max_r", max_range_, 80.0);
-        node_handle_.param("min_r", min_range_, 2.7);
-        node_handle_.param("uprightness_thr", uprightness_thr_, 0.5);
-        node_handle_.param("adaptive_seed_selection_margin", adaptive_seed_selection_margin_, -1.1);
-        node_handle_.param("RNR_ver_angle_thr", RNR_ver_angle_thr_, -15.0);
-        //node_handle_.param("RNR_intensity_thr", RNR_intensity_thr_, 0.2);
-        node_handle_.param("max_flatness_storage", max_flatness_storage_, 1000);
-        node_handle_.param("max_elevation_storage", max_elevation_storage_, 1000);
-        node_handle_.param("enable_RNR", enable_RNR_, true);
-        node_handle_.param("enable_RVPF", enable_RVPF_, true);
-        node_handle_.param("enable_TGR", enable_TGR_, true);
-
-        ROS_INFO("Sensor Height: %f", sensor_height_);
-        ROS_INFO("Num of Iteration: %d", num_iter_);
-        ROS_INFO("Num of LPR: %d", num_lpr_);
-        ROS_INFO("Num of min. points: %d", num_min_pts_);
-        ROS_INFO("Seeds Threshold: %f", th_seeds_);
-        ROS_INFO("Distance Threshold: %f", th_dist_);
-        ROS_INFO("Max. range:: %f", max_range_);
-        ROS_INFO("Min. range:: %f", min_range_);
-        ROS_INFO("Normal vector threshold: %f", uprightness_thr_);
-        ROS_INFO("adaptive_seed_selection_margin: %f", adaptive_seed_selection_margin_);
-
-        // CZM denotes 'Concentric Zone Model'. Please refer to our paper
-        node_handle_.param("czm/num_zones", num_zones_, 4);
-        node_handle_.param("czm/num_sectors_each_zone", num_sectors_each_zone_, vector<int>());
-        node_handle_.param("czm/num_rings_each_zone", num_rings_each_zone_, vector<int>());
-        node_handle_.param("czm/elevation_thresholds", elevation_thr_, vector<double>());
-        node_handle_.param("czm/flatness_thresholds", flatness_thr_, vector<double>());
-        std::cout<<"num_sectors_each_zone_ = "<<num_sectors_each_zone_.size()<<std::endl;
-        std::cout<<"elevation_thresholds = "<<elevation_thr_.size()<<std::endl;
-
-        ROS_INFO("Num. zones: %d", num_zones_);
-
-        if (num_zones_ != 4 || num_sectors_each_zone_.size() != num_rings_each_zone_.size()) {
-            throw invalid_argument("Some parameters are wrong! Check the num_zones and num_rings/sectors_each_zone");
-        }
-        if (elevation_thr_.size() != flatness_thr_.size()) {
-            throw invalid_argument("Some parameters are wrong! Check the elevation/flatness_thresholds");
-        }
-
-        cout << (boost::format("Num. sectors: %d, %d, %d, %d") % num_sectors_each_zone_[0] % num_sectors_each_zone_[1] %
-                 num_sectors_each_zone_[2] %
-                 num_sectors_each_zone_[3]).str() << endl;
-        cout << (boost::format("Num. rings: %01d, %01d, %01d, %01d") % num_rings_each_zone_[0] %
-                 num_rings_each_zone_[1] %
-                 num_rings_each_zone_[2] %
-                 num_rings_each_zone_[3]).str() << endl;
-        cout << (boost::format("elevation_thr_: %0.4f, %0.4f, %0.4f, %0.4f ") % elevation_thr_[0] % elevation_thr_[1] %
-                 elevation_thr_[2] %
-                 elevation_thr_[3]).str() << endl;
-        cout << (boost::format("flatness_thr_: %0.4f, %0.4f, %0.4f, %0.4f ") % flatness_thr_[0] % flatness_thr_[1] %
-                 flatness_thr_[2] %
-                 flatness_thr_[3]).str() << endl;
-        num_rings_of_interest_ = elevation_thr_.size();
-
-        //node_handle_.param("visualize", visualize_, true);
-
-        int num_polygons = std::inner_product(num_rings_each_zone_.begin(), num_rings_each_zone_.end(), num_sectors_each_zone_.begin(), 0);
-        //poly_list_.header.frame_id = "map";
-        //poly_list_.polygons.reserve(num_polygons);
-
-        revert_pc_.reserve(NUM_HEURISTIC_MAX_PTS_IN_PATCH);
-        ground_pc_.reserve(NUM_HEURISTIC_MAX_PTS_IN_PATCH);
-        regionwise_ground_.reserve(NUM_HEURISTIC_MAX_PTS_IN_PATCH);
-        regionwise_nonground_.reserve(NUM_HEURISTIC_MAX_PTS_IN_PATCH);
-
-        //PlaneViz        = node_handle_.advertise<jsk_recognition_msgs::PolygonArray>("plane", 100, true);
-        //pub_revert_pc   = node_handle_.advertise<sensor_msgs::PointCloud2>("revert_pc", 100, true);
-        //pub_reject_pc   = node_handle_.advertise<sensor_msgs::PointCloud2>("reject_pc", 100, true);
-        //pub_normal      = node_handle_.advertise<sensor_msgs::PointCloud2>("normals", 100, true);
-        //pub_noise       = node_handle_.advertise<sensor_msgs::PointCloud2>("noise", 100, true);
-        //pub_vertical    = node_handle_.advertise<sensor_msgs::PointCloud2>("vertical", 100, true);
-
-        min_range_z2_ = (7 * min_range_ + max_range_) / 8.0;
-        min_range_z3_ = (3 * min_range_ + max_range_) / 4.0;
-        min_range_z4_ = (min_range_ + max_range_) / 2.0;
-
-        min_ranges_ = {min_range_, min_range_z2_, min_range_z3_, min_range_z4_};
-        ring_sizes_ = {(min_range_z2_ - min_range_) / num_rings_each_zone_.at(0),
-                      (min_range_z3_ - min_range_z2_) / num_rings_each_zone_.at(1),
-                      (min_range_z4_ - min_range_z3_) / num_rings_each_zone_.at(2),
-                      (max_range_ - min_range_z4_) / num_rings_each_zone_.at(3)};
-        sector_sizes_ = {2 * M_PI / num_sectors_each_zone_.at(0), 2 * M_PI / num_sectors_each_zone_.at(1),
-                        2 * M_PI / num_sectors_each_zone_.at(2),
-                        2 * M_PI / num_sectors_each_zone_.at(3)};
-
-        cout << "INITIALIZATION COMPLETE" << endl;
-
-        for (int i = 0; i < num_zones_; i++) {
-            Zone z;
-            initialize_zone(z, num_sectors_each_zone_[i], num_rings_each_zone_[i]);
-            ConcentricZoneModel_.push_back(z);
-        }
+    if (num_zones_ != 4 || num_sectors_each_zone_.size() != num_rings_each_zone_.size()) {
+        throw invalid_argument("Some parameters are wrong! Check the num_zones and num_rings/sectors_each_zone");
+    }
+    if (elevation_thr_.size() != flatness_thr_.size()) {
+        throw invalid_argument("Some parameters are wrong! Check the elevation/flatness_thresholds");
     }
 
-    std::pair<pcl::PointCloud<PointT>, pcl::PointCloud<PointT>> estimate_ground(pcl::PointCloud<PointT> cloud_in);
+    cout << (boost::format("Num. sectors: %d, %d, %d, %d") % num_sectors_each_zone_[0] % num_sectors_each_zone_[1] %
+             num_sectors_each_zone_[2] %
+             num_sectors_each_zone_[3]).str() << endl;
+    cout << (boost::format("Num. rings: %01d, %01d, %01d, %01d") % num_rings_each_zone_[0] %
+             num_rings_each_zone_[1] %
+             num_rings_each_zone_[2] %
+             num_rings_each_zone_[3]).str() << endl;
+    cout << (boost::format("elevation_thr_: %0.4f, %0.4f, %0.4f, %0.4f ") % elevation_thr_[0] % elevation_thr_[1] %
+             elevation_thr_[2] %
+             elevation_thr_[3]).str() << endl;
+    cout << (boost::format("flatness_thr_: %0.4f, %0.4f, %0.4f, %0.4f ") % flatness_thr_[0] % flatness_thr_[1] %
+             flatness_thr_[2] %
+             flatness_thr_[3]).str() << endl;
+    num_rings_of_interest_ = elevation_thr_.size();
 
-private:
+    //node_handle_.param("visualize", visualize_, true);
 
-    // Every private member variable is written with the undescore("_") in its end.
+    int num_polygons = std::inner_product(num_rings_each_zone_.begin(), num_rings_each_zone_.end(), num_sectors_each_zone_.begin(), 0);
+    //poly_list_.header.frame_id = "map";
+    //poly_list_.polygons.reserve(num_polygons);
 
-    ros::NodeHandle node_handle_;
+    revert_pc_.reserve(NUM_HEURISTIC_MAX_PTS_IN_PATCH);
+    ground_pc_.reserve(NUM_HEURISTIC_MAX_PTS_IN_PATCH);
+    regionwise_ground_.reserve(NUM_HEURISTIC_MAX_PTS_IN_PATCH);
+    regionwise_nonground_.reserve(NUM_HEURISTIC_MAX_PTS_IN_PATCH);
 
-    std::recursive_mutex mutex_;
+    //PlaneViz        = node_handle_.advertise<jsk_recognition_msgs::PolygonArray>("plane", 100, true);
+    //pub_revert_pc   = node_handle_.advertise<sensor_msgs::PointCloud2>("revert_pc", 100, true);
+    //pub_reject_pc   = node_handle_.advertise<sensor_msgs::PointCloud2>("reject_pc", 100, true);
+    //pub_normal      = node_handle_.advertise<sensor_msgs::PointCloud2>("normals", 100, true);
+    //pub_noise       = node_handle_.advertise<sensor_msgs::PointCloud2>("noise", 100, true);
+    //pub_vertical    = node_handle_.advertise<sensor_msgs::PointCloud2>("vertical", 100, true);
 
-    int num_iter_;
-    int num_lpr_;
-    int num_min_pts_;
-    int num_zones_;
-    int num_rings_of_interest_;
+    min_range_z2_ = (7 * min_range_ + max_range_) / 8.0;
+    min_range_z3_ = (3 * min_range_ + max_range_) / 4.0;
+    min_range_z4_ = (min_range_ + max_range_) / 2.0;
 
-    double sensor_height_;
-    double th_seeds_;
-    double th_dist_;
-    double th_seeds_v_;
-    double th_dist_v_;
-    double max_range_;
-    double min_range_;
-    double uprightness_thr_;
-    double adaptive_seed_selection_margin_;
-    double min_range_z2_; // 12.3625
-    double min_range_z3_; // 22.025
-    double min_range_z4_; // 41.35
-    double RNR_ver_angle_thr_;
-    //double RNR_intensity_thr_;
+    min_ranges_ = {min_range_, min_range_z2_, min_range_z3_, min_range_z4_};
+    ring_sizes_ = {(min_range_z2_ - min_range_) / num_rings_each_zone_.at(0),
+                  (min_range_z3_ - min_range_z2_) / num_rings_each_zone_.at(1),
+                  (min_range_z4_ - min_range_z3_) / num_rings_each_zone_.at(2),
+                  (max_range_ - min_range_z4_) / num_rings_each_zone_.at(3)};
+    sector_sizes_ = {2 * M_PI / num_sectors_each_zone_.at(0), 2 * M_PI / num_sectors_each_zone_.at(1),
+                    2 * M_PI / num_sectors_each_zone_.at(2),
+                    2 * M_PI / num_sectors_each_zone_.at(3)};
 
-    bool verbose_;
-    bool enable_RNR_;
-    bool enable_RVPF_;
-    bool enable_TGR_;
+    cout << "INITIALIZATION COMPLETE" << endl;
 
-    int max_flatness_storage_, max_elevation_storage_;
-    std::vector<double> update_flatness_[4];
-    std::vector<double> update_elevation_[4];
+    for (int i = 0; i < num_zones_; i++) {
+        Zone z;
+        initialize_zone(z, num_sectors_each_zone_[i], num_rings_each_zone_[i]);
+        ConcentricZoneModel_.push_back(z);
+    }
+}
 
-    float d_;
-
-    VectorXf normal_;
-    MatrixXf pnormal_;
-    VectorXf singular_values_;
-    Eigen::Matrix3f cov_;
-    Eigen::Vector4f pc_mean_;
-
-    // For visualization
-    //bool visualize_;
-
-    vector<int> num_sectors_each_zone_;
-    vector<int> num_rings_each_zone_;
-
-    vector<double> sector_sizes_;
-    vector<double> ring_sizes_;
-    vector<double> min_ranges_;
-    vector<double> elevation_thr_;
-    vector<double> flatness_thr_;
-
-    queue<int> noise_idxs_;
-
-    vector<Zone> ConcentricZoneModel_;
-
-    //jsk_recognition_msgs::PolygonArray poly_list_;
-
-    //ros::Publisher PlaneViz, pub_revert_pc, pub_reject_pc, pub_normal, pub_noise, pub_vertical;
-    pcl::PointCloud<PointT> revert_pc_, reject_pc_, noise_pc_, vertical_pc_;
-    pcl::PointCloud<PointT> ground_pc_;
-
-    pcl::PointCloud<pcl::PointXYZINormal> normals_;
-
-    pcl::PointCloud<PointT> regionwise_ground_, regionwise_nonground_;
-
-    void initialize_zone(Zone &z, int num_sectors, int num_rings);
-
-    void flush_patches_in_zone(Zone &patches, int num_sectors, int num_rings);
-    void flush_patches(std::vector<Zone> &czm);
-
-    void pc2czm(const pcl::PointCloud<PointT> &src, std::vector<Zone> &czm, pcl::PointCloud<PointT> &cloud_nonground);
-
-    void reflected_noise_removal(pcl::PointCloud<PointT> &cloud, pcl::PointCloud<PointT> &cloud_nonground);
-
-    void temporal_ground_revert(pcl::PointCloud<PointT> &cloud_ground, pcl::PointCloud<PointT> &cloud_nonground,
-                                std::vector<double> ring_flatness, std::vector<RevertCandidate<PointT>> candidates,
-                                int concentric_idx);
-
-    void calc_mean_stdev(std::vector<double> vec, double &mean, double &stdev);
-
-    void update_elevation_thr();
-    void update_flatness_thr();
-
-    double xy2theta(const double &x, const double &y);
-
-    double xy2radius(const double &x, const double &y);
-
-    void estimate_plane(const pcl::PointCloud<PointT> &ground);
-
-    void extract_piecewiseground(
-            const int zone_idx, const pcl::PointCloud<PointT> &src,
-            pcl::PointCloud<PointT> &dst,
-            pcl::PointCloud<PointT> &non_ground_dst);
-
-    void extract_initial_seeds(
-            const int zone_idx, const pcl::PointCloud<PointT> &p_sorted,
-            pcl::PointCloud<PointT> &init_seeds);
-
-    void extract_initial_seeds(
-            const int zone_idx, const pcl::PointCloud<PointT> &p_sorted,
-            pcl::PointCloud<PointT> &init_seeds, double th_seed);
-
-    /***
-     * For visulization of Ground Likelihood Estimation
-     */
-    //geometry_msgs::PolygonStamped set_polygons(int zone_idx, int r_idx, int theta_idx, int num_split);
-
-    /* void set_ground_likelihood_estimation_status(
-            const int zone_idx, const int ring_idx,
-            const int concentric_idx,
-            const double z_vec,
-            const double z_elevation,
-            const double ground_flatness); */
-
-};
-
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::initialize_zone(Zone &z, int num_sectors, int num_rings) {
     z.clear();
     pcl::PointCloud<PointT> cloud;
@@ -304,7 +146,7 @@ void PatchWorkpp<PointT>::initialize_zone(Zone &z, int num_sectors, int num_ring
     }
 }
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::flush_patches_in_zone(Zone &patches, int num_sectors, int num_rings) {
     for (int i = 0; i < num_sectors; i++) {
         for (int j = 0; j < num_rings; j++) {
@@ -313,7 +155,7 @@ void PatchWorkpp<PointT>::flush_patches_in_zone(Zone &patches, int num_sectors, 
     }
 }
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::flush_patches(vector<Zone> &czm) {
     for (int k = 0; k < num_zones_; k++) {
         for (int i = 0; i < num_rings_each_zone_[k]; i++) {
@@ -326,15 +168,21 @@ void PatchWorkpp<PointT>::flush_patches(vector<Zone> &czm) {
     if( verbose_ ) cout << "Flushed patches" << endl;
 }
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::estimate_plane(const pcl::PointCloud<PointT> &ground) {
     pcl::computeMeanAndCovarianceMatrix(ground, cov_, pc_mean_);
-    // Singular Value Decomposition: SVD
-    Eigen::JacobiSVD<Eigen::MatrixXf> svd(cov_, Eigen::DecompositionOptions::ComputeFullU);
-    singular_values_ = svd.singularValues();
+    // Fast closed-form eigendecomposition of the 3x3 covariance (cf. patchwork-plusplus v1.4.1).
+    // Eigenvalues are ascending, whereas JacobiSVD::singularValues() is descending, so repack.
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> solver;
+    solver.computeDirect(cov_);
+    Eigen::Vector3f evals = solver.eigenvalues();
+    evals = evals.cwiseMax(0.0f);  // covariance is PSD; clamp numerical negatives
+    // 注意：singular_values_ 是动态 VectorXf，逗号初始化不会自动 resize（会越界写），
+    // 必须用赋值表达式让其正确调整大小；reverse() 使其与 JacobiSVD 一致按降序排列
+    singular_values_ = evals.reverse();
 
     // use the least singular vector as normal
-    normal_ = (svd.matrixU().col(2));
+    normal_ = solver.eigenvectors().col(0);
 
     if (normal_(2) < 0) { for(int i=0; i<3; i++) normal_(i) *= -1; }
 
@@ -345,7 +193,7 @@ void PatchWorkpp<PointT>::estimate_plane(const pcl::PointCloud<PointT> &ground) 
     d_ = -(normal_.transpose() * seeds_mean)(0, 0);
 }
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::extract_initial_seeds(
         const int zone_idx, const pcl::PointCloud<PointT> &p_sorted,
         pcl::PointCloud<PointT> &init_seeds, double th_seed) {
@@ -381,7 +229,7 @@ void PatchWorkpp<PointT>::extract_initial_seeds(
     }
 }
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::extract_initial_seeds(
         const int zone_idx, const pcl::PointCloud<PointT> &p_sorted,
         pcl::PointCloud<PointT> &init_seeds) {
@@ -417,8 +265,8 @@ void PatchWorkpp<PointT>::extract_initial_seeds(
     }
 }
 
-template<typename PointT> inline
-void PatchWorkpp<PointT>::reflected_noise_removal(pcl::PointCloud<PointT> &cloud_in, pcl::PointCloud<PointT> &cloud_nonground)
+template <typename PointT>
+void PatchWorkpp<PointT>::reflected_noise_removal(const pcl::PointCloud<PointT> &cloud_in, pcl::PointCloud<PointT> &cloud_nonground)
 {
     for (int i=0; i<cloud_in.size(); i++)
     {
@@ -426,8 +274,10 @@ void PatchWorkpp<PointT>::reflected_noise_removal(pcl::PointCloud<PointT> &cloud
         double z = cloud_in[i].z;
         double ver_angle_in_deg = atan2(z, r)*180/M_PI;
 
-        //if ( ver_angle_in_deg < RNR_ver_angle_thr_ && z < -sensor_height_-0.8 && cloud_in[i].intensity < RNR_intensity_thr_)
-        if ( ver_angle_in_deg < RNR_ver_angle_thr_ && z < -sensor_height_-0.8)
+        // 恢复官方三条件 RNR（点类型已含 intensity）。
+        // 注意 rslidar 的 intensity 为 0~255 量程，官方 0.2 是 0~1 量程，
+        // yaml 中 RNR_intensity_thr 需按传感器量程设置（如 50）
+        if ( ver_angle_in_deg < RNR_ver_angle_thr_ && z < -sensor_height_-0.8 && cloud_in[i].intensity < RNR_intensity_thr_)
         {
             cloud_nonground.push_back(cloud_in[i]);
             noise_pc_.push_back(cloud_in[i]);
@@ -444,11 +294,14 @@ void PatchWorkpp<PointT>::reflected_noise_removal(pcl::PointCloud<PointT> &cloud
     ->error points removal -> extract ground seeds -> ground plane fit mainloop
 */
 
-template<typename PointT> inline
+template <typename PointT>
 std::pair<pcl::PointCloud<PointT>, pcl::PointCloud<PointT>> PatchWorkpp<PointT>::estimate_ground(
-        pcl::PointCloud<PointT> cloud_in) {
+        const pcl::PointCloud<PointT> &cloud_in) {
 
     unique_lock<recursive_mutex> lock(mutex_);
+
+    // Defensive: drop any stale noise indices left over from a previous frame
+    noise_idxs_ = {};
 
 /*     poly_list_.header.stamp = ros::Time::now();
     poly_list_.header.frame_id = cloud_in.header.frame_id;
@@ -688,7 +541,7 @@ std::pair<pcl::PointCloud<PointT>, pcl::PointCloud<PointT>> PatchWorkpp<PointT>:
     return std::pair<pcl::PointCloud<PointT>, pcl::PointCloud<PointT>>(cloud_nonground, cloud_ground);
 }
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::update_elevation_thr(void)
 {
     for (int i=0; i<num_rings_of_interest_; i++)
@@ -719,7 +572,7 @@ void PatchWorkpp<PointT>::update_elevation_thr(void)
     return;
 }
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::update_flatness_thr(void)
 {
     for (int i=0; i<num_rings_of_interest_; i++)
@@ -746,7 +599,7 @@ void PatchWorkpp<PointT>::update_flatness_thr(void)
     return;
 }
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::temporal_ground_revert(pcl::PointCloud<PointT> &cloud_ground, pcl::PointCloud<PointT> &cloud_nonground,
                                                std::vector<double> ring_flatness, std::vector<RevertCandidate<PointT>> candidates,
                                                int concentric_idx)
@@ -818,7 +671,7 @@ void PatchWorkpp<PointT>::temporal_ground_revert(pcl::PointCloud<PointT> &cloud_
 }
 
 // For adaptive
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::extract_piecewiseground(
         const int zone_idx, const pcl::PointCloud<PointT> &src,
         pcl::PointCloud<PointT> &dst,
@@ -907,7 +760,7 @@ void PatchWorkpp<PointT>::extract_piecewiseground(
     }
 }
 
-/* template<typename PointT> inline
+/* template <typename PointT>
 geometry_msgs::PolygonStamped PatchWorkpp<PointT>::set_polygons(int zone_idx, int r_idx, int theta_idx, int num_split) {
     geometry_msgs::PolygonStamped polygons;
     // Set point of polygon. Start from RL and ccw
@@ -955,7 +808,7 @@ geometry_msgs::PolygonStamped PatchWorkpp<PointT>::set_polygons(int zone_idx, in
     return polygons;
 } */
 
-/* template<typename PointT> inline
+/* template <typename PointT>
 void PatchWorkpp<PointT>::set_ground_likelihood_estimation_status(
         const int zone_idx, const int ring_idx,
         const int concentric_idx,
@@ -981,7 +834,7 @@ void PatchWorkpp<PointT>::set_ground_likelihood_estimation_status(
     }
 } */
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::calc_mean_stdev(std::vector<double> vec, double &mean, double &stdev)
 {
     if (vec.size() <= 1) return;
@@ -993,7 +846,7 @@ void PatchWorkpp<PointT>::calc_mean_stdev(std::vector<double> vec, double &mean,
     stdev = sqrt(stdev);
 }
 
-template<typename PointT> inline
+template <typename PointT>
 double PatchWorkpp<PointT>::xy2theta(const double &x, const double &y) { // 0 ~ 2 * PI
     // if (y >= 0) {
     //     return atan2(y, x); // 1, 2 quadrant
@@ -1005,12 +858,12 @@ double PatchWorkpp<PointT>::xy2theta(const double &x, const double &y) { // 0 ~ 
     return angle > 0 ? angle : 2*M_PI+angle;
 }
 
-template<typename PointT> inline
+template <typename PointT>
 double PatchWorkpp<PointT>::xy2radius(const double &x, const double &y) {
     return sqrt(pow(x, 2) + pow(y, 2));
 }
 
-template<typename PointT> inline
+template <typename PointT>
 void PatchWorkpp<PointT>::pc2czm(const pcl::PointCloud<PointT> &src, std::vector<Zone> &czm, pcl::PointCloud<PointT> &cloud_nonground) {
 
     for (int i=0; i<src.size(); i++) {
@@ -1044,4 +897,5 @@ void PatchWorkpp<PointT>::pc2czm(const pcl::PointCloud<PointT> &src, std::vector
     if (verbose_) cout << "[ CZM ] Divides pointcloud into the concentric zone model" << endl;
 }
 
-#endif
+// 本工程全流水线只用 PointXYZILID 一种点类型：显式实例化，实现留在 .cpp（节点链接 patchwork_plusplus 库即可）
+template class PatchWorkpp<::PointXYZILID>;

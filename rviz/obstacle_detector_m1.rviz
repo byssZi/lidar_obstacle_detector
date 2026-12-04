@@ -1,0 +1,151 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+  - Class: rviz/Views
+    Name: Views
+  - Class: rviz/Time
+    Name: Time
+  # 内嵌参数面板（替代独立 rqt_reconfigure 窗口）
+  - Class: lidar_obstacle_detector/ObstacleReconfigurePanel
+    Name: 参数配置
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz/Grid
+      Name: Grid
+      Enabled: true
+      Value: true
+      Color: 100; 100; 100
+      Cell Size: 10
+      Plane Cell Count: 12
+      Reference Frame: <Fixed Frame>
+
+    # 地面点云：蓝色细点（经过高度图精修，伪障碍已滤除）
+    - Class: rviz/PointCloud2
+      Name: Ground
+      Enabled: true
+      Value: true
+      Topic: /obstacle_detector/cloud_ground
+      Style: Points
+      Size (m): 0.04
+      Alpha: 0.7
+      Color Transformer: FlatColor
+      Color: 60; 150; 255
+      Queue Size: 2
+      Decay Time: 0
+
+    # 非地面点云：红色粗点
+    - Class: rviz/PointCloud2
+      Name: Nonground
+      Enabled: true
+      Value: true
+      Topic: /obstacle_detector/cloud_clusters
+      Style: Points
+      Size (m): 0.12
+      Alpha: 1
+      Color Transformer: FlatColor
+      Color: 255; 80; 80
+      Queue Size: 2
+      Decay Time: 0
+
+    # 相机画面（含融合叠加：绿点=非地面点投影 红框=YOLO检测 青蓝线框=跟踪3D框投影）
+    - Class: rviz/Image
+      Name: CameraView
+      Enabled: true
+      Value: true
+      Image Topic: /fusion/camera_view
+      Transport Hint: raw
+      Unreliable: false
+      Median window: 5
+      Min Value: 0
+      Max Value: 1
+      Normalize Range: true
+      Queue Size: 2
+
+    # 无 label 障碍 2.5D 立体柱可视化（半透明方柱，绿→黄→红按柱高渐变）
+    - Class: rviz/MarkerArray
+      Name: PillarMarkers
+      Enabled: true
+      Value: true
+      Marker Topic: /obstacle_detector/pillars_markers
+      Queue Size: 2
+
+    # 聚类结果：intensity 编码簇实例 id，彩虹着色=每个障碍物一种颜色
+    #（需将 Intensity Min/Max 固定为 0~15：id 超过 15 的簇颜色循环）
+    - Class: rviz/PointCloud2
+      Name: ClustersByID
+      Enabled: true
+      Value: true
+      Topic: /obstacle_detector/cloud_labeled
+      Style: Points
+      Size (m): 0.2
+      Alpha: 1
+      Color Transformer: Intensity
+      Channel Name: intensity
+      Min Intensity: 0
+      Max Intensity: 15
+      Autocompute Intensity Bounds: false
+      Queue Size: 2
+      Decay Time: 0
+
+    # 障碍物包围盒（L形/PCA/AABB 框 + 尺寸滤波，红色线框）
+    - Class: rviz/MarkerArray
+      Name: BoundingBoxes
+      Enabled: true
+      Value: true
+      Marker Topic: /obstacle_detector/jsk_bboxes
+      Queue Size: 10
+
+    # 目标 ID 文本（白色，参考 multi_object_tracker 风格）
+    - Class: rviz/MarkerArray
+      Name: ObjectIDs
+      Enabled: true
+      Value: true
+      Marker Topic: /obstacle_detector/bounding_boxes_id
+      Queue Size: 10
+
+    # 底面凸包（黄色闭合线）
+    - Class: rviz/MarkerArray
+      Name: ConvexHulls
+      Enabled: true
+      Value: true
+      Marker Topic: /obstacle_detector/bounding_boxes_hull
+      Queue Size: 10
+
+
+    # 可行驶区域占据栅格（非地面点为边界，极角扫掠自由空间；25=可行驶）
+    - Class: rviz/Map
+      Name: DrivableArea
+      Enabled: true
+      Value: true
+      Topic: /obstacle_detector/drivable_area
+      Color Scheme: costmap
+      Alpha: 0.35
+      Draw Behind: true
+      Queue Size: 2
+  Global Options:
+    Fixed Frame: rslidar   # M1 传感器坐标系
+    Background Color: 48; 48; 48
+  Tools:
+    - Class: rviz/Interact
+    - Class: rviz/MoveCamera
+    - Class: rviz/Measure
+  Value: true
+  Views:
+    Current:
+      Class: rviz/Orbit
+      Name: Current View
+      Distance: 55
+      Focal Point:
+        X: 15
+        Y: 0
+        Z: -2
+      Pitch: 0.4
+      Yaw: 3.14
+      Target Frame: <Fixed Frame>
+Window Geometry:
+  Height: 950
+  Width: 1500
+  Hide Left Dock: false
+  参数配置:
+    collapsed: false
